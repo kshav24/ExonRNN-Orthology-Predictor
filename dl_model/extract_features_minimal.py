@@ -97,6 +97,7 @@ GRANTHAM = {
 
 # V6 retains every V5 feature and adds d4v, an unsaturated molecular-clock
 # signal based on transversions at four-fold-degenerate third codon positions.
+# V10 adds 5 protein-architecture feature groups (13 new continuous features).
 FEATURE_ORDER = [
     'kmer4_cosine',
     'transition_ratio',
@@ -130,6 +131,13 @@ FEATURE_ORDER = [
     'max_kaks_window',
     # V6: appended so every V5 feature keeps its original column index.
     'd4v',
+    # V6.1 / V10: Translated protein features (BLOSUM)
+    'aa_blosum62_mean',
+    'aa_blosum62_negative_frac',
+    'aa_longest_conserved_run_norm',
+    # V10.1: Minimal non-redundant protein-architecture features
+    'aa_pairwise_coverage',
+    'query_internal_stop_fraction',
 ]
 
 # Explicit V5 contract for loading/training the existing V5 checkpoint.  New
@@ -417,6 +425,325 @@ def nonsyn_entropy(positions, total_len):
     return float(-np.sum(p * np.log2(p)))
 
 # ---------------------------------------------------------------------------
+# Translated Protein Features (BLOSUM & Conservation)
+# ---------------------------------------------------------------------------
+BLOSUM62 = {
+    ('W', 'F'): 1, ('L', 'R'): -2, ('S', 'P'): -1, ('V', 'T'): 0, ('Q', 'Q'): 5, 
+    ('N', 'A'): -2, ('Z', 'Y'): -2, ('W', 'R'): -3, ('Q', 'A'): -1, ('S', 'D'): 0, 
+    ('H', 'A'): -2, ('S', 'H'): -1, ('H', 'H'): 8, ('I', 'D'): -3, ('B', 'N'): 3, 
+    ('W', 'A'): -3, ('Y', 'M'): -1, ('G', 'F'): -3, ('B', 'G'): -1, ('B', 'C'): -3, 
+    ('Y', 'I'): -1, ('Z', 'V'): -2, ('A', 'A'): 4, ('N', 'M'): -2, ('Z', 'R'): 0, 
+    ('T', 'T'): 5, ('W', 'D'): -4, ('C', 'C'): 9, ('Y', 'E'): -2, ('S', 'Z'): 0, 
+    ('B', 'A'): -2, ('B', 'Y'): -3, ('I', 'L'): 2, ('W', 'C'): -2, ('H', 'D'): -1, 
+    ('N', 'N'): 6, ('I', 'T'): -1, ('C', 'A'): 0, ('B', 'W'): -4, ('W', 'H'): -2, 
+    ('S', 'Q'): 0, ('Y', 'A'): -2, ('Z', 'M'): -1, ('N', 'F'): -3, ('H', 'G'): -2, 
+    ('M', 'M'): 5, ('I', 'C'): -1, ('Y', 'D'): -3, ('Z', 'F'): -3, ('V', 'Q'): -2, 
+    ('B', 'M'): -3, ('B', 'I'): -3, ('Y', 'H'): 2, ('Z', 'D'): 1, ('Z', 'B'): 1, 
+    ('W', 'M'): -1, ('C', 'F'): -2, ('B', 'H'): 1, ('W', 'I'): -3, ('C', 'D'): -3, 
+    ('S', 'A'): 1, ('H', 'F'): -1, ('I', 'F'): 0, ('B', 'D'): 4, ('V', 'M'): 1, 
+    ('B', 'F'): -3, ('Y', 'C'): -2, ('W', 'L'): -2, ('H', 'C'): -3, ('I', 'A'): -1, 
+    ('M', 'A'): -1, ('W', 'P'): -4, ('Y', 'N'): -2, ('Z', 'N'): 0, ('V', 'I'): 3, 
+    ('N', 'D'): 1, ('Z', 'H'): 0, ('V', 'C'): -1, ('N', 'C'): -3, ('Z', 'C'): -3, 
+    ('S', 'R'): -1, ('S', 'E'): 0, ('Y', 'G'): -3, ('I', 'G'): -4, ('V', 'A'): 0, 
+    ('Y', 'F'): 3, ('Z', 'A'): -1, ('Y', 'P'): -3, ('N', 'R'): 0, ('Y', 'R'): -2, 
+    ('B', 'S'): 0, ('W', 'T'): -2, ('N', 'Q'): 0, ('B', 'R'): -1, ('Y', 'S'): -2, 
+    ('Z', 'G'): -2, ('Y', 'T'): -2, ('V', 'G'): -3, ('Y', 'W'): 2, ('B', 'Q'): 0, 
+    ('W', 'V'): -3, ('B', 'V'): -3, ('B', 'T'): -1, ('Y', 'Y'): 7, ('I', 'H'): -3, 
+    ('B', 'P'): -2, ('V', 'F'): -1, ('N', 'G'): 0, ('M', 'R'): -1, ('C', 'R'): -3, 
+    ('T', 'F'): -2, ('N', 'H'): 1, ('B', 'E'): 1, ('S', 'C'): -1, ('V', 'D'): -3, 
+    ('W', 'Y'): 2, ('S', 'G'): 0, ('M', 'F'): 0, ('I', 'M'): 1, ('V', 'E'): -2, 
+    ('S', 'F'): -2, ('I', 'E'): -3, ('T', 'A'): 0, ('I', 'N'): -3, ('T', 'D'): -1, 
+    ('N', 'L'): -3, ('T', 'C'): -1, ('N', 'P'): -2, ('T', 'E'): -1, ('C', 'Q'): -3, 
+    ('T', 'G'): -2, ('N', 'T'): 0, ('W', 'G'): -2, ('W', 'S'): -3, ('S', 'S'): 4, 
+    ('N', 'W'): -4, ('I', 'P'): -3, ('M', 'G'): -3, ('N', 'Y'): -2, ('T', 'H'): -2, 
+    ('N', 'V'): -3, ('I', 'R'): -3, ('T', 'L'): -1, ('N', 'E'): 0, ('M', 'C'): -1, 
+    ('C', 'E'): -4, ('T', 'M'): -1, ('C', 'M'): -1, ('W', 'W'): 11, ('I', 'Q'): -3, 
+    ('T', 'N'): 0, ('M', 'D'): -3, ('I', 'S'): -2, ('C', 'P'): -3, ('T', 'P'): -1, 
+    ('M', 'H'): -2, ('C', 'T'): -1, ('T', 'Q'): -1, ('W', 'N'): -4, ('T', 'R'): -1, 
+    ('M', 'E'): -2, ('S', 'M'): -1, ('T', 'S'): 1, ('C', 'G'): -3, ('M', 'L'): 2, 
+    ('V', 'H'): -3, ('S', 'N'): 1, ('C', 'L'): -1, ('V', 'N'): -3, ('M', 'N'): -2, 
+    ('C', 'H'): -3, ('V', 'L'): 1, ('S', 'L'): -2, ('M', 'P'): -2, ('T', 'W'): -2, 
+    ('M', 'Q'): 0, ('T', 'Y'): -2, ('V', 'R'): -3, ('T', 'V'): 0, ('M', 'S'): -1, 
+    ('S', 'T'): 1, ('V', 'P'): -2, ('S', 'W'): -3, ('M', 'T'): -1, ('V', 'S'): -2, 
+    ('S', 'Y'): -2, ('C', 'S'): -1, ('M', 'W'): -1, ('S', 'V'): -2, ('M', 'Y'): -1, 
+    ('V', 'W'): -3, ('V', 'Y'): -1, ('C', 'V'): -1, ('W', 'Q'): -2, ('Z', 'E'): 4, 
+    ('Z', 'Q'): 3, ('Z', 'L'): -3, ('W', 'E'): -3, ('Z', 'K'): 1, ('Z', 'S'): 0, 
+    ('Z', 'W'): -3, ('Z', 'T'): -1, ('Z', 'P'): -1, ('B', 'K'): 0, ('B', 'L'): -4, 
+    ('A', 'C'): 0, ('A', 'E'): -1, ('A', 'D'): -2, ('A', 'G'): 0, ('A', 'F'): -2, 
+    ('A', 'I'): -1, ('A', 'H'): -2, ('A', 'K'): -1, ('A', 'M'): -1, ('A', 'L'): -1, 
+    ('A', 'N'): -2, ('A', 'Q'): -1, ('A', 'P'): -1, ('A', 'S'): 1, ('A', 'R'): -1, 
+    ('A', 'T'): 0, ('A', 'W'): -3, ('A', 'V'): 0, ('A', 'Y'): -2, ('A', 'Z'): -1, 
+    ('A', 'B'): -2, ('C', 'B'): -3, ('E', 'A'): -1, ('E', 'C'): -4, ('E', 'B'): 1, 
+    ('E', 'E'): 5, ('E', 'D'): 2, ('E', 'G'): -2, ('E', 'F'): -3, ('E', 'I'): -3, 
+    ('E', 'H'): 0, ('E', 'K'): 1, ('E', 'M'): -2, ('E', 'L'): -3, ('E', 'N'): 0, 
+    ('E', 'Q'): 2, ('E', 'P'): -1, ('E', 'S'): 0, ('E', 'R'): 0, ('E', 'T'): -1, 
+    ('E', 'W'): -3, ('E', 'V'): -2, ('E', 'Y'): -2, ('E', 'Z'): 4, ('D', 'A'): -2, 
+    ('D', 'C'): -3, ('D', 'B'): 4, ('D', 'E'): 2, ('D', 'D'): 6, ('D', 'G'): -1, 
+    ('D', 'F'): -3, ('D', 'I'): -3, ('D', 'H'): -1, ('D', 'K'): -1, ('D', 'M'): -3, 
+    ('D', 'L'): -4, ('D', 'N'): 1, ('D', 'Q'): 0, ('D', 'P'): -1, ('D', 'S'): 0, 
+    ('D', 'R'): -2, ('D', 'T'): -1, ('D', 'W'): -4, ('D', 'V'): -3, ('D', 'Y'): -3, 
+    ('D', 'Z'): 1, ('G', 'A'): 0, ('G', 'C'): -3, ('G', 'B'): -1, ('G', 'E'): -2, 
+    ('G', 'D'): -1, ('G', 'G'): 6, ('G', 'F'): -3, ('G', 'I'): -4, ('G', 'H'): -2, 
+    ('G', 'K'): -2, ('G', 'M'): -3, ('G', 'L'): -4, ('G', 'N'): 0, ('G', 'Q'): -2, 
+    ('G', 'P'): -2, ('G', 'S'): 0, ('G', 'R'): -2, ('G', 'T'): -2, ('G', 'W'): -2, 
+    ('G', 'V'): -3, ('G', 'Y'): -3, ('G', 'Z'): -2, ('F', 'A'): -2, ('F', 'C'): -2, 
+    ('F', 'B'): -3, ('F', 'E'): -3, ('F', 'D'): -3, ('F', 'G'): -3, ('F', 'F'): 6, 
+    ('F', 'I'): 0, ('F', 'H'): -1, ('F', 'K'): -3, ('F', 'M'): 0, ('F', 'L'): 0, 
+    ('F', 'N'): -3, ('F', 'Q'): -3, ('F', 'P'): -4, ('F', 'S'): -2, ('F', 'R'): -3, 
+    ('F', 'T'): -2, ('F', 'W'): 1, ('F', 'V'): -1, ('F', 'Y'): 3, ('F', 'Z'): -3, 
+    ('I', 'B'): -3, ('I', 'Z'): -3, ('I', 'I'): 4, ('H', 'B'): 1, ('H', 'E'): 0, 
+    ('H', 'Z'): 0, ('K', 'A'): -1, ('K', 'C'): -3, ('K', 'B'): 0, ('K', 'E'): 1, 
+    ('K', 'D'): -1, ('K', 'G'): -2, ('K', 'F'): -3, ('K', 'I'): -3, ('K', 'H'): -1, 
+    ('K', 'K'): 5, ('K', 'M'): -1, ('K', 'L'): -2, ('K', 'N'): 0, ('K', 'Q'): 1, 
+    ('K', 'P'): -1, ('K', 'S'): 0, ('K', 'R'): 2, ('K', 'T'): -1, ('K', 'W'): -3, 
+    ('K', 'V'): -2, ('K', 'Y'): -2, ('K', 'Z'): 1, ('M', 'B'): -3, ('M', 'Z'): -1, 
+    ('L', 'A'): -1, ('L', 'C'): -1, ('L', 'B'): -4, ('L', 'E'): -3, ('L', 'D'): -4, 
+    ('L', 'G'): -4, ('L', 'F'): 0, ('L', 'I'): 2, ('L', 'H'): -3, ('L', 'K'): -2, 
+    ('L', 'M'): 2, ('L', 'L'): 4, ('L', 'N'): -3, ('L', 'Q'): -2, ('L', 'P'): -3, 
+    ('L', 'S'): -2, ('L', 'R'): -2, ('L', 'T'): -1, ('L', 'W'): -2, ('L', 'V'): 1, 
+    ('L', 'Y'): -1, ('L', 'Z'): -3, ('N', 'B'): 3, ('N', 'Z'): 0, ('Q', 'B'): 0, 
+    ('Q', 'C'): -3, ('Q', 'E'): 2, ('Q', 'D'): 0, ('Q', 'G'): -2, ('Q', 'F'): -3, 
+    ('Q', 'H'): 0, ('Q', 'K'): 1, ('Q', 'N'): 0, ('Q', 'P'): -1, ('Q', 'R'): 1, 
+    ('Q', 'W'): -2, ('Q', 'V'): -2, ('Q', 'Y'): -1, ('Q', 'Z'): 3, ('P', 'A'): -1, 
+    ('P', 'C'): -3, ('P', 'B'): -2, ('P', 'E'): -1, ('P', 'D'): -1, ('P', 'G'): -2, 
+    ('P', 'F'): -4, ('P', 'I'): -3, ('P', 'H'): -2, ('P', 'K'): -1, ('P', 'M'): -2, 
+    ('P', 'L'): -3, ('P', 'N'): -2, ('P', 'Q'): -1, ('P', 'P'): 7, ('P', 'S'): -1, 
+    ('P', 'R'): -2, ('P', 'T'): -1, ('P', 'W'): -4, ('P', 'V'): -2, ('P', 'Y'): -3, 
+    ('P', 'Z'): -1, ('S', 'B'): 0, ('R', 'A'): -1, ('R', 'B'): -1, ('R', 'E'): 0, 
+    ('R', 'D'): -2, ('R', 'G'): -2, ('R', 'F'): -3, ('R', 'H'): 0, ('R', 'K'): 2, 
+    ('R', 'N'): 0, ('R', 'Q'): 1, ('R', 'P'): -2, ('R', 'R'): 5, ('R', 'W'): -3, 
+    ('R', 'V'): -3, ('R', 'Y'): -2, ('R', 'Z'): 0, ('T', 'B'): -1, ('T', 'Z'): -1, 
+    ('W', 'B'): -4, ('W', 'Z'): -3, ('V', 'B'): -3, ('V', 'Z'): -2, ('Y', 'B'): -3, 
+    ('Y', 'Z'): -2, ('Z', 'Z'): 4
+}
+
+def get_blosum(a, b):
+    if (a, b) in BLOSUM62: return BLOSUM62[(a, b)]
+    if (b, a) in BLOSUM62: return BLOSUM62[(b, a)]
+    return 0
+
+def codon_to_aa_or_gap(codon):
+    if len(codon) != 3 or "-" in codon or codon not in CODON_TABLE:
+        return None
+    aa = CODON_TABLE[codon]
+    return None if aa == "*" else aa
+
+def protein_features(c1_list, c2_list):
+    """Calculates BLOSUM mean, negative fraction, and longest conserved run."""
+    blosum_scores = []
+    longest_run = 0
+    current_run = 0
+    valid_sites = 0
+    
+    for codon1, codon2 in zip(c1_list, c2_list):
+        aa1 = codon_to_aa_or_gap(codon1)
+        aa2 = codon_to_aa_or_gap(codon2)
+
+        if aa1 is None or aa2 is None:
+            current_run = 0
+            continue
+
+        valid_sites += 1
+        score = get_blosum(aa1, aa2)
+        blosum_scores.append(score)
+
+        if score >= 0:
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+
+    if valid_sites == 0:
+        return np.nan, np.nan, np.nan
+
+    return (
+        float(np.mean(blosum_scores)),
+        float(np.mean(np.asarray(blosum_scores) < 0)),
+        float(longest_run / valid_sites),
+    )
+
+
+def full_protein_features(c1_list, c2_list):
+    """All V10 protein-architecture features computed in a single pass."""
+    total_columns = len(list(zip(c1_list, c2_list)))  # paired codon columns
+    if total_columns == 0:
+        return {k: np.nan for k in [
+            'aa_blosum62_mean', 'aa_blosum62_negative_frac',
+            'aa_longest_conserved_run_norm', 'aa_pairwise_coverage',
+            'aa_gap_fraction', 'aa_longest_gap_run_norm',
+            'query_internal_stop_count', 'query_internal_stop_fraction',
+            'stop_position_relative', 'n_terminal_aa_coverage',
+            'c_terminal_aa_coverage', 'terminal_coverage_difference',
+            'aa_conserved_block_fraction_6', 'aa_physicochemical_jsd',
+            'aa_alignment_missing',
+        ]}
+
+    # --- Single-pass over paired codons ---
+    blosum_scores = []
+    longest_conserved = 0
+    current_conserved = 0
+    valid_sites = 0
+    gap_invalid_columns = 0
+    longest_gap = 0
+    current_gap = 0
+
+    # For conserved-block-fraction-6
+    run_lengths = []
+
+    # For stop-codon detection (query only)
+    STOP_CODONS = {'TAA', 'TAG', 'TGA'}
+    query_stops = []  # positions of internal stops
+    last_valid_query_pos = -1
+
+    # For terminal coverage: track which positions are valid
+    position_valid = []
+
+    # AA composition vectors for JSD
+    PHYSCHEM = {'A': 0, 'V': 0, 'I': 0, 'L': 0, 'M': 0, 'F': 0, 'W': 0, 'P': 0,  # hydrophobic
+                'S': 1, 'T': 1, 'N': 1, 'Q': 1, 'Y': 1, 'H': 1,  # polar
+                'K': 2, 'R': 2,  # positive
+                'D': 3, 'E': 3,  # negative
+                'G': 4, 'C': 4}  # special
+    comp1 = np.zeros(5, dtype=np.float64)
+    comp2 = np.zeros(5, dtype=np.float64)
+    comp1_total = 0
+    comp2_total = 0
+
+    # Find last complete query codon position (to exclude terminal stop)
+    # A "complete" codon: 3 nt, no gaps, valid ACGT
+    VALID_BASES = {'A', 'C', 'G', 'T'}
+    query_complete_positions = [
+        i for i, (co1, co2) in enumerate(zip(c1_list, c2_list))
+        if len(co2) == 3 and '-' not in co2 and set(co2.upper()) <= VALID_BASES
+    ]
+    last_complete_query_pos = query_complete_positions[-1] if query_complete_positions else -1
+
+    for i, (codon1, codon2) in enumerate(zip(c1_list, c2_list)):
+        aa1 = codon_to_aa_or_gap(codon1)
+        aa2 = codon_to_aa_or_gap(codon2)
+
+        # Stop-codon check on query (internal only)
+        # Terminal stop = the last complete query codon; everything else is internal
+        if codon2.upper() in STOP_CODONS and i != last_complete_query_pos:
+            query_stops.append(i)
+
+        # AA composition (independent of pairing)
+        if aa1 is not None and aa1 in PHYSCHEM:
+            comp1[PHYSCHEM[aa1]] += 1
+            comp1_total += 1
+        if aa2 is not None and aa2 in PHYSCHEM:
+            comp2[PHYSCHEM[aa2]] += 1
+            comp2_total += 1
+
+        if aa1 is None or aa2 is None:
+            # Gap/invalid column — flush any active conserved run BEFORE resetting
+            if current_conserved > 0:
+                run_lengths.append(current_conserved)
+            current_conserved = 0
+            gap_invalid_columns += 1
+            current_gap += 1
+            longest_gap = max(longest_gap, current_gap)
+            position_valid.append(False)
+            continue
+
+        # Valid paired AA site
+        current_gap = 0
+        valid_sites += 1
+        position_valid.append(True)
+        score = get_blosum(aa1, aa2)
+        blosum_scores.append(score)
+
+        if score >= 0:
+            current_conserved += 1
+            longest_conserved = max(longest_conserved, current_conserved)
+        else:
+            if current_conserved > 0:
+                run_lengths.append(current_conserved)
+            current_conserved = 0
+
+    # Flush last run
+    if current_conserved > 0:
+        run_lengths.append(current_conserved)
+
+    # --- Compute all features ---
+
+    # BLOSUM features (Group 0 — V6.1 originals)
+    if valid_sites == 0:
+        blosum_mean = np.nan
+        blosum_neg_frac = np.nan
+        conserved_run_norm = np.nan
+    else:
+        blosum_mean = float(np.mean(blosum_scores))
+        blosum_neg_frac = float(np.mean(np.asarray(blosum_scores) < 0))
+        conserved_run_norm = float(longest_conserved / valid_sites)
+
+    # Count ref valid AAs for coverage denominator
+    ref_valid = sum(1 for c in c1_list if codon_to_aa_or_gap(c) is not None)
+
+    # Group 1: Protein Indel Burden
+    aa_pairwise_coverage = float(valid_sites / max(ref_valid, 1))
+    aa_gap_fraction = float(gap_invalid_columns / total_columns) if total_columns > 0 else np.nan
+    aa_longest_gap_run_norm = float(longest_gap / total_columns) if total_columns > 0 else np.nan
+
+    # Group 2: Stop-Codon Disruption
+    query_valid_codons = sum(1 for c in c2_list if len(c) == 3 and '-' not in c)
+    q_stop_count = len(query_stops)
+    q_stop_frac = float(q_stop_count / max(query_valid_codons, 1))
+    # Earliest internal stop position relative to total length
+    if query_stops:
+        stop_pos_rel = float(query_stops[0] / total_columns)
+    else:
+        stop_pos_rel = 1.0  # no internal stop = full length
+
+    # Group 3: Terminal Asymmetry
+    n_positions = len(position_valid)
+    boundary = max(1, int(n_positions * 0.2))
+    n_term_valid = sum(position_valid[:boundary])
+    c_term_valid = sum(position_valid[max(0, n_positions - boundary):])
+    n_term_cov = float(n_term_valid / boundary) if boundary > 0 else np.nan
+    c_term_cov = float(c_term_valid / boundary) if boundary > 0 else np.nan
+    term_diff = abs(n_term_cov - c_term_cov) if (not np.isnan(n_term_cov) and not np.isnan(c_term_cov)) else np.nan
+
+    # Group 4: Conserved Block Fraction (runs >= 6)
+    if valid_sites > 0:
+        block_sites = sum(r for r in run_lengths if r >= 6)
+        block_frac_6 = float(block_sites / valid_sites)
+    else:
+        block_frac_6 = np.nan
+
+    # Group 5: Physicochemical JSD
+    if comp1_total > 0 and comp2_total > 0:
+        p = comp1 / comp1_total
+        q = comp2 / comp2_total
+        m = 0.5 * (p + q)
+        eps = 1e-12
+        kl_pm = np.sum(p * np.log2((p + eps) / (m + eps)))
+        kl_qm = np.sum(q * np.log2((q + eps) / (m + eps)))
+        jsd = float(0.5 * kl_pm + 0.5 * kl_qm)
+    else:
+        jsd = np.nan
+
+    aa_alignment_missing = float(not np.isfinite(blosum_mean))
+
+    return {
+        'aa_blosum62_mean': blosum_mean,
+        'aa_blosum62_negative_frac': blosum_neg_frac,
+        'aa_longest_conserved_run_norm': conserved_run_norm,
+        'aa_pairwise_coverage': aa_pairwise_coverage,
+        'aa_gap_fraction': aa_gap_fraction,
+        'aa_longest_gap_run_norm': aa_longest_gap_run_norm,
+        'query_internal_stop_count': float(q_stop_count),
+        'query_internal_stop_fraction': q_stop_frac,
+        'stop_position_relative': stop_pos_rel,
+        'n_terminal_aa_coverage': n_term_cov,
+        'c_terminal_aa_coverage': c_term_cov,
+        'terminal_coverage_difference': term_diff,
+        'aa_conserved_block_fraction_6': block_frac_6,
+        'aa_physicochemical_jsd': jsd,
+        'aa_alignment_missing': aa_alignment_missing,
+    }
+
+# ---------------------------------------------------------------------------
 # Main feature extractor
 # ---------------------------------------------------------------------------
 def extract_features(seq1, seq2, exon_number=None, total_exons=None):
@@ -500,6 +827,10 @@ def extract_features(seq1, seq2, exon_number=None, total_exons=None):
     # Number of aligned codon pairs usable by the v4 RNN.  This is part of
     # the feature contract used when dl_orthology_model_v4.pth was trained.
     n_valid = sum(1 for c1, c2 in zip(c1, c2) if '-' not in c1 and '-' not in c2)
+    
+    aa_blosum_mean, aa_blosum_neg_frac, aa_run_norm = protein_features(c1, c2)
+    pf = full_protein_features(c1, c2)
+    aa_alignment_missing = pf['aa_alignment_missing']
 
     return {
         'kmer4_cosine':              kmer_cosine(seq1, seq2, 4),
@@ -525,14 +856,28 @@ def extract_features(seq1, seq2, exon_number=None, total_exons=None):
         'period3_power':             p3   if p3   is not None else np.nan,
         'spectral_entropy':          sent if sent is not None else np.nan,
         'exon_position_relative':    exon_number / total_exons if (exon_number is not None and total_exons not in (None, 0)) else np.nan,
-        # CESAR low-variance — kept for completeness, flagged
         'align_longest_ungapped_norm': longest_run / align_len if align_len > 0 else np.nan,
         'pct_cds_retained':          ungap2 / max(1, ungap1),
-        # NEW — pure functional class identity
         'aa_freq_cosine':            aa_freq_cosine(c1, c2),
         'n_valid_codons':            n_valid,
         'exon_length_ratio':         ungap1 / max(1, ungap2),
         'max_kaks_window':           kaks_max,
+        # V10: All protein-architecture features
+        'aa_blosum62_mean':              pf['aa_blosum62_mean'],
+        'aa_blosum62_negative_frac':     pf['aa_blosum62_negative_frac'],
+        'aa_longest_conserved_run_norm': pf['aa_longest_conserved_run_norm'],
+        'aa_pairwise_coverage':          pf['aa_pairwise_coverage'],
+        'aa_gap_fraction':               pf['aa_gap_fraction'],
+        'aa_longest_gap_run_norm':       pf['aa_longest_gap_run_norm'],
+        'query_internal_stop_count':     pf['query_internal_stop_count'],
+        'query_internal_stop_fraction':  pf['query_internal_stop_fraction'],
+        'stop_position_relative':        pf['stop_position_relative'],
+        'n_terminal_aa_coverage':        pf['n_terminal_aa_coverage'],
+        'c_terminal_aa_coverage':        pf['c_terminal_aa_coverage'],
+        'terminal_coverage_difference':  pf['terminal_coverage_difference'],
+        'aa_conserved_block_fraction_6': pf['aa_conserved_block_fraction_6'],
+        'aa_physicochemical_jsd':        pf['aa_physicochemical_jsd'],
+        'aa_alignment_missing':          aa_alignment_missing,
     }
 
 # ---------------------------------------------------------------------------

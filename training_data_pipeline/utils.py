@@ -1,211 +1,212 @@
 #!/usr/bin/env python3
+# requires: python>=3.10
 """
-utils.py — CESAR pipeline utilities
+utils.py — Fixed CESAR pipeline utilities (Phase 1).
+
+Fixes vs legacy utils.py:
+  - Preserves trailing spaces in CESAR stdout (rstrip('\\r\\n') instead of .strip()).
+  - Configurable UCSC_TOOLS_DIR and CESAR_TOOLS_DIR via environment variables
+    with safe auto-detection fallbacks for both local laptop and ssh tower.
+  - Safe subprocess invocation (shell=False for list commands, explicit cwd).
+  - Robust multi-line FASTA / CESAR2 / CESAR3 alignment parser.
 """
 
-import subprocess
+import logging
 import os
+import shlex
+import subprocess
 import tempfile
+from typing import Dict, List, Optional, Sequence, Union
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_TOOL_DIRS = [
+    "/home/keshav/ucsc_tools",
+    "/home/keshav/CESAR2.0/tools",
+    "/home/keshav/CESAR2.0/kent/bin",
+    "/home/macatamo/bin",
+    "/home/macatamo/keshav/cesar3/tools",
+    "/home/macatamo/keshav/ucsc_tools",
+]
 
 
-# ── Subprocess ────────────────────────────────────────────────────────────────
-
-def run_subprocess(command, return_output=False):
-    """
-    Run a shell command. Uses shell=True so paths with colons/spaces work
-    and so mafExtract/twoBitToFa flags are parsed correctly.
-    """
+def _build_tool_env() -> Dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = "/home/keshav/ucsc_tools:/home/keshav/CESAR2.0/tools:" + env.get("PATH", "")
+    extra_dirs: List[str] = []
+    for var in ("UCSC_TOOLS_DIR", "CESAR_TOOLS_DIR"):
+        val = env.get(var, "").strip()
+        if val:
+            extra_dirs.extend(p for p in val.split(os.pathsep) if p)
+    for d in _DEFAULT_TOOL_DIRS:
+        if os.path.isdir(d) and d not in extra_dirs:
+            extra_dirs.append(d)
+    if extra_dirs:
+        env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def run_subprocess(
+    command: Union[Sequence[str], str],
+    return_output: bool = False,
+    cwd: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Execute a subprocess safely without shell injection.
+    When return_output=True, preserves trailing spaces (rstrip('\\r\\n') only)
+    so CESAR alignments ending in intron spaces are never truncated.
+    """
+    env = _build_tool_env()
+    if isinstance(command, str):
+        cmd_list = shlex.split(command)
+    else:
+        cmd_list = list(command)
 
     result = subprocess.run(
-        command, shell=True, capture_output=True, env=env)
-
-    stdout_text = result.stdout.decode('utf-8', errors='replace')
-    stderr_text = result.stderr.decode('utf-8', errors='replace')
+        cmd_list,
+        shell=False,
+        capture_output=True,
+        env=env,
+        cwd=cwd,
+    )
+    stdout_text = result.stdout.decode("utf-8", errors="replace")
+    stderr_text = result.stderr.decode("utf-8", errors="replace")
 
     if result.returncode != 0:
-        raise RuntimeError(f"Command failed: {command}\n{stderr_text}")
+        raise RuntimeError(f"Command failed ({result.returncode}): {' '.join(cmd_list)}\n{stderr_text}")
 
     if return_output:
-        return stdout_text.strip()
+        return stdout_text.rstrip("\r\n")
+    return None
 
 
-# ── Temp files ────────────────────────────────────────────────────────────────
-
-def create_temp_file():
-    """Create a temp file in /dev/shm (RAM-backed, fast)."""
-    fd, path = tempfile.mkstemp(dir='/dev/shm', prefix='cesar_')
+def create_temp_file(prefix: str = "cesar_") -> str:
+    """Create a temp file in /dev/shm (RAM-backed) if available, else system temp."""
+    tmp_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    fd, path = tempfile.mkstemp(dir=tmp_dir, prefix=prefix)
     os.close(fd)
     return path
 
 
-# ── FASTA / sequence ──────────────────────────────────────────────────────────
+create_temp_devshm = create_temp_file
 
-def fasta_to_dict(fasta_file):
-    """Parse FASTA → {header: sequence}. Header is text after '>' up to first space."""
+
+def fasta_to_dict(fasta_file: str) -> Dict[str, str]:
+    """Parse FASTA -> {header_first_word: sequence}."""
     if not os.path.isfile(fasta_file):
         raise FileNotFoundError(f"FASTA file not found: {fasta_file}")
-    result = {}
-    seq_id, seq = None, []
-    with open(fasta_file) as fh:
+    result: Dict[str, str] = {}
+    seq_id: Optional[str] = None
+    seq_parts: List[str] = []
+    with open(fasta_file, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
-            if line.startswith('>'):
+            if not line:
+                continue
+            if line.startswith(">"):
                 if seq_id is not None:
-                    result[seq_id] = ''.join(seq)
-                seq_id = line[1:].split()[0]   # first word after '>'
-                seq = []
+                    result[seq_id] = "".join(seq_parts)
+                seq_id = line[1:].split()[0]
+                seq_parts = []
             else:
-                seq.append(line)
+                seq_parts.append(line)
     if seq_id is not None:
-        result[seq_id] = ''.join(seq)
+        result[seq_id] = "".join(seq_parts)
     return result
 
 
-def reverse_comp(sequence):
-    """Reverse complement of a DNA sequence (handles upper and lower case)."""
-    table = str.maketrans('ATGCatgcNn', 'TACGtacgNn')
-    return sequence.translate(table)[::-1]
-
-
-# ── 2bit sequence extraction ──────────────────────────────────────────────────
-
-def get_sequence_from_2bit(start, end, chrom, two_bit_file):
+def parse_cesar_alignment(raw_text: str) -> Optional[Dict[str, str]]:
     """
-    Extract sequence from a 2bit file.
-    Coordinates are 0-based half-open [start, end), same as twoBitToFa convention.
+    Parse CESAR2 / CESAR3 stdout FASTA alignment safely.
+    - Ignores prepended non-'>' warning lines.
+    - Supports multi-line FASTA sequence blocks.
+    - Preserves spaces in sequence lines (only strips '\\r\\n').
+    Returns {'ref_header', 'ref_seq', 'query_header', 'query_seq'} or None.
     """
+    if not raw_text:
+        return None
+    records: List[tuple[str, str]] = []
+    cur_header: Optional[str] = None
+    cur_seq: List[str] = []
+
+    for line in raw_text.splitlines():
+        clean_line = line.rstrip("\r\n")
+        if clean_line.startswith(">"):
+            if cur_header is not None:
+                records.append((cur_header, "".join(cur_seq)))
+            cur_header = clean_line
+            cur_seq = []
+        elif cur_header is not None:
+            # Do NOT strip spaces: CESAR uses spaces ' ' to represent introns in ref_seq
+            if clean_line != "":
+                cur_seq.append(clean_line)
+
+    if cur_header is not None:
+        records.append((cur_header, "".join(cur_seq)))
+
+    if len(records) < 2:
+        return None
+
+    return {
+        "ref_header": records[0][0],
+        "ref_seq": records[0][1],
+        "query_header": records[1][0],
+        "query_seq": records[1][1],
+    }
+
+
+_COMP_TABLE = str.maketrans("ATGCatgcNn-", "TACGtacgNn-")
+
+
+def reverse_comp(sequence: str) -> str:
+    """Reverse complement DNA sequence (preserves case and gaps)."""
+    return sequence.translate(_COMP_TABLE)[::-1]
+
+
+def get_sequence_from_2bit(start: int, end: int, chrom: str, two_bit_file: str) -> str:
+    """Extract 0-based half-open [start, end) sequence from a .2bit file."""
     if start < 0:
         start = 0
     if start >= end:
         raise ValueError(f"Invalid coordinates: {chrom}:{start}-{end}")
-    cmd = f"twoBitToFa {two_bit_file}:{chrom}:{start}-{end} stdout"
-    raw = run_subprocess(cmd, return_output=True)
-    return ''.join(line for line in raw.split('\n') if not line.startswith('>'))
+    cmd = ["twoBitToFa", f"{two_bit_file}:{chrom}:{start}-{end}", "stdout"]
+    raw = run_subprocess(cmd, return_output=True) or ""
+    return "".join(line for line in raw.splitlines() if not line.startswith(">"))
 
 
-# ── MAF extraction & filtering ────────────────────────────────────────────────
-
-def run_maf_extract(maf_index, output_file, chromosome, exon):
-    """
-    Run mafExtract for one exon region.
-    exon: "start-end" string (0-based half-open coordinates).
-    """
-    start, end = exon.split('-')
-    cmd = f"mafExtract {maf_index} -region={chromosome}:{start}-{end} {output_file}"
-    run_subprocess(cmd)
-
-
-def filter_maf_file(input_maf, output_maf, species_list):
-    """
-    Filter a MAF file to keep only alignment blocks that contain at least one
-    species from species_list.  Within each kept block, all s-lines are written
-    (ref + query species); i-lines and e-lines are discarded.
-    """
-    species_set = set(species_list)
-
-    with open(input_maf) as fi, open(output_maf, 'w') as fo:
-        block_lines     = []
-        block_has_query = False
-
-        for line in fi:
-            stripped = line.strip()
-
-            # Pass through file-level header comments
-            if stripped.startswith('##') or (stripped.startswith('#') and not block_lines):
-                fo.write(line)
-                continue
-
-            # Blank line = end of alignment block
-            if stripped == '':
-                if block_has_query:
-                    fo.writelines(block_lines)
-                    fo.write('\n')
-                block_lines = []
-                block_has_query = False
-                continue
-
-            # Start of a new alignment block
-            if stripped.startswith('a'):
-                block_lines     = [line]
-                block_has_query = False
-
-            # Sequence lines only (skip i-lines, e-lines, q-lines)
-            elif stripped.startswith('s'):
-                parts = stripped.split()
-                if len(parts) >= 7 and '.' in parts[1]:
-                    sp = parts[1].split('.')[0]
-                    if sp in species_set:
-                        block_has_query = True
-                block_lines.append(line)
-
-        # Flush last block
-        if block_lines and block_has_query:
-            fo.writelines(block_lines)
-
-def get_sline_data(line):
-    """
-    Parse an 's' line from a MAF file.
-    Format: s src start size strand srcSize text
-    """
-    parts = line.split()
-    src = parts[1]
-    if '.' in src:
-        species, chromosome = src.split('.', 1)
-    else:
-        species, chromosome = src, src
-    start = int(parts[2])
-    size = int(parts[3])
-    strand = parts[4]
-    src_size = int(parts[5])
-    seq = parts[6]
-    return species, chromosome, start, size, strand, src_size, seq
-
-# Alias for backwards compatibility with geneloss logic
-create_temp_devshm = create_temp_file
-
-
-# ── GenePred parsing ──────────────────────────────────────────────────────────
-
-def parse_genepred_line(line):
-    """
-    Parse one GenePred-format line.
-    Expected columns: transcript_id, chrom, strand, gene_start, gene_end,
-                      cds_start, cds_end, exons (comma-separated start-end pairs)
-    """
-    fields = line.strip().split('\t')
+def parse_genepred_line(line: str) -> Dict:
+    """Parse one GenePred-format line into gene_info dict."""
+    fields = line.strip().split("\t")
     if len(fields) < 8:
         raise ValueError(f"Invalid GenePred line: {line.strip()}")
-    exon_coords = []
-    for pair in fields[7].split(','):
+    exon_coords: List[str] = []
+    for pair in fields[7].split(","):
         pair = pair.strip()
-        if pair and '-' in pair:
-            s, e = map(int, pair.split('-'))
-            exon_coords.append(f"{s}-{e}")
+        if pair and "-" in pair:
+            s_str, e_str = pair.split("-", 1)
+            exon_coords.append(f"{int(s_str)}-{int(e_str)}")
     return {
-        'transcript_id': fields[0],
-        'chromosome':    fields[1],
-        'strand':        fields[2],
-        'gene_start':    int(fields[3]),
-        'gene_end':      int(fields[4]),
-        'cds_start':     int(fields[5]),
-        'cds_end':       int(fields[6]),
-        'exons':         exon_coords,
+        "transcript_id": fields[0],
+        "chromosome": fields[1],
+        "strand": fields[2],
+        "gene_start": int(fields[3]),
+        "gene_end": int(fields[4]),
+        "cds_start": int(fields[5]),
+        "cds_end": int(fields[6]),
+        "exons": exon_coords,
     }
 
 
-def load_genepred_file(genepred_file, transcript_ids=None):
-    """Load GenePred file → {transcript_id: gene_info dict}."""
-    transcripts = {}
-    with open(genepred_file) as fh:
+def load_genepred_file(genepred_file: str, transcript_ids: Optional[set] = None) -> Dict[str, Dict]:
+    """Load GenePred file -> {transcript_id: gene_info dict}."""
+    transcripts: Dict[str, Dict] = {}
+    with open(genepred_file, "r", encoding="utf-8") as fh:
         for line in fh:
-            if not line.strip() or line.startswith('#'):
+            if not line.strip() or line.startswith("#"):
                 continue
             try:
                 info = parse_genepred_line(line)
-                tid  = info['transcript_id']
-                if transcript_ids and tid not in transcript_ids:
+                tid = info["transcript_id"]
+                if transcript_ids is not None and tid not in transcript_ids:
                     continue
                 transcripts[tid] = info
             except ValueError:
