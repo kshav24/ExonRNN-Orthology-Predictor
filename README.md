@@ -1,12 +1,15 @@
 # ExonRNN Orthology Predictor
 
-ExonRNN is an exon-level recurrent neural orthology predictor and 4-layer
-**Orthology Gate** for comparative genomics pipelines. It sits downstream of
-CESAR multi-exon realignment (such as
-[`geneloss_pipeline`](https://github.com/kshav24/geneloss_pipeline)) and upstream
-of `GeneLossCaller` or HyPhy `RELAX` to distinguish true 1:1 orthologs from
-paralog misprojections, localized chimeric exons, tandem-family ambiguities,
-and sister-taxon copy switches.
+ExonRNN is an exon-resolution recurrent neural orthology predictor and 4-layer
+**Orthology Gate** for any aligned coding-sequence or exon-level alignment
+input (whether produced by whole-genome projection tools such as CESAR or TOGA,
+exon-based orthology callers, or custom pairwise and multi-species CDS
+alignments). It can be integrated directly into comparative genomics workflows
+such as [`geneloss_pipeline`](https://github.com/kshav24/geneloss_pipeline) or
+run upstream of gene-loss calling and evolutionary selection analyses (e.g.,
+HyPhy `RELAX`, `aBSREL`, `BUSTED`, or `PAML`) to distinguish true 1:1 orthologs
+from paralog misprojections, localized chimeric exons, tandem-family
+ambiguities, and sister-taxon copy switches.
 
 Two pretrained models are bundled:
 
@@ -17,10 +20,28 @@ Two pretrained models are bundled:
   from aligned coding sequences and evolutionary clocks with no external binary
   dependencies.
 
-Terminal pure-gap (`---`) exon rows produced by 5' or 3' assembly truncation
-are stripped prior to feature extraction and `total_exons` calculation, whereas
-internal pure-gap exons (flanked on both sides by aligned coding exons) are
-retained as genuine biological exon-deletion evidence.
+## Exon-Resolution Orthology Scoring
+
+Unlike gene-level classifiers that collapse an entire alignment into a single
+summary vector, `ExonRNN` processes the ordered sequence of exons with a
+bidirectional GRU and a dedicated per-exon classification head (`exon_head`)
+alongside length-masked attention pooling:
+
+- **Joint transcript and per-exon probabilities:** Every gene model receives
+  both a transcript-level orthology probability (`p_transcript`) and per-exon
+  probabilities (`p_exons`, summarized in the audit output via `min_exon_p` and
+  `delta_paralog_min_exon`).
+- **Localized chimeric-exon detection and masking:** Exon-level scoring enables
+  `OrthologyGate` to pinpoint single- or few-exon paralog jumps inside an
+  otherwise orthologous gene (`MASK_CHIMERIC_EXON`, reporting exact 1-based
+  `mask_exons` indices) without discarding the entire locus, while protecting
+  conserved exons (`>= 0.85` aligned nucleotide or amino-acid identity) from
+  false masking.
+- **Internal deletions vs. terminal truncation:** Internal pure-gap (`---`)
+  exons flanked on both sides by aligned coding exons are preserved as genuine
+  exon-deletion evidence, whereas 5' and 3' terminal pure-`---` truncation
+  artifacts are stripped prior to feature extraction so boundary assembly gaps
+  never bias orthology scores.
 
 ## What The Tool Does
 
@@ -165,7 +186,10 @@ sister-taxon `dS` checks.
 
 ## Output Format
 
-`predict_orthology.py` writes an 18-column tab-separated file:
+`predict_orthology.py` writes an 18-column tab-separated file combining
+transcript-level confidence (`p_transcript`, `tier`, `d_k2p`, `d_aa`,
+`delta_paralog_whole`), exon-resolution diagnostics (`min_exon_p`,
+`delta_paralog_min_exon`, `mask_exons`), and Layer 3/4 gate decisions:
 
 ```text
 gene_model_id    transcript_id    species    p_transcript    tier    d_k2p    d_aa    delta_paralog_whole    delta_paralog_min_exon    dup_vs_spec_ratio    best_paralog_bitscore    is_tandem_family_caution    min_exon_p    mask_exons    sister_ds_ratio    mode    action    reason
