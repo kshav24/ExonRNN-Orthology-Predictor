@@ -6,10 +6,5 @@ __pycache__/
 .venv/
 venv/
 *.pkl
-*.npz
 *.log
 .DS_Store
-feature_cache*/
-Training_data/
-non_placental_training_data/
-mm10_eval_data/
